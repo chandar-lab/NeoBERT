@@ -4,7 +4,8 @@ __all__ = [
     "NeoBERTLMHead",
     "NeoBERT",
     "NeoBERTConfig",
-    "NomicBERTForSequenceClassification",
+    "NeoBERTForSequenceClassification",
+    "NeoBERTLMHeadOriginal",
 ]
 
 from .model import (
@@ -13,5 +14,9 @@ from .model import (
     NeoBERTLMHead,
     NeoBERT,
     NeoBERTConfig,
-    NomicBERTForSequenceClassification,
+    NeoBERTForSequenceClassification,
+    #MoEBlock
 )
+from .neobert_original import  NeoBERTLMHead as NeoBERTLMHeadOriginal
+
+

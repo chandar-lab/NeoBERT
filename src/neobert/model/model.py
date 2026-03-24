@@ -10,12 +10,20 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
-from torch.nn.functional import scaled_dot_product_attention
+from torch.nn.functional import scaled_dot_product_attention,softmax
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional,Union
 from functools import partial
 
-from xformers.ops import SwiGLU, memory_efficient_attention
+import logging
+logger = logging.getLogger(__name__)
+
+#ONLY for testing on cpu reasons
+import torch._dynamo
+torch._dynamo.config.suppress_errors = True
+
+#If using GPUs not CPU
+# from xformers.ops import SwiGLU, memory_efficient_attention  #DOES NOT WORK ON A NODE WITH NO GPU
 
 from datasets import Dataset
 
@@ -27,6 +35,18 @@ from tqdm import tqdm
 from .rmsnorm import RMSNorm
 from .rotary import precompute_freqs_cis, apply_rotary_emb
 
+# #FOR TESTING WITH NO GPU!
+import torch.nn.functional as F
+class SwiGLU(nn.Module):
+    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int, bias: bool = True):
+        super().__init__()
+        self.in_proj = nn.Linear(in_dim, hidden_dim * 2, bias=bias)
+        self.out_proj = nn.Linear(hidden_dim, out_dim, bias=bias)
+
+    def forward(self, x):
+        x_proj = self.in_proj(x)
+        x1, x2 = x_proj.chunk(2, dim=-1)
+        return self.out_proj(F.silu(x1) * x2)
 
 class NeoBERTConfig(PretrainedConfig):
     model_type = "neobert"
@@ -45,12 +65,24 @@ class NeoBERTConfig(PretrainedConfig):
         rope: bool = True,
         norm_eps: float = 1e-06,
         hidden_act: str = "SwiGLU",
-        vocab_size: int = 32064,
+        vocab_size: int = 32768,
         pad_token_id: int = 0,
         max_length: int = 1024,
-        flash_attention: bool = True,
+        flash_attention: bool = False,  # SWITCH TO TRUE if using xformers
         base_scale: float = 1.0 / (960.0**0.5),
         ngpt: bool = False,
+        dropout_prob: float = 0.0,
+        #added attributes
+        router_jitter_noise = 1e-5,
+        routing_strategy = "top_k",
+        num_experts_per_tok_training = 8,
+        num_experts_per_tok_inference = 2,
+        min_expert_cumprob_per_token = 0.4,
+        dropout_max_prob = None,
+        dropout_router_weight_threshold = None,
+        expert_cost_exponent = 2,
+        expert_sizes="0,1536,3072",
+        apply_expert_dropout: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -75,7 +107,324 @@ class NeoBERTConfig(PretrainedConfig):
         self.flash_attention = flash_attention
         self.base_scale = base_scale
         self.ngpt = ngpt
+        self.dropout_prob = dropout_prob
+        #Added modules
+        self.router_jitter_noise = router_jitter_noise
+        self.routing_strategy = routing_strategy
+        self.num_experts_per_tok_training = num_experts_per_tok_training 
+        self.num_experts_per_tok_inference = num_experts_per_tok_inference
+        self.min_expert_cumprob_per_token = min_expert_cumprob_per_token
+        self.dropout_max_prob = dropout_max_prob
+        self.dropout_router_weight_threshold = dropout_router_weight_threshold
+        self.expert_cost_exponent = expert_cost_exponent
+        self.expert_sizes = expert_sizes
+        self.apply_expert_dropout = apply_expert_dropout
         self.kwargs = kwargs
+
+
+
+class Expert(nn.Module):
+# ATTENTION A LA CONFIG QUI DOIT ETRE NEOBERTCONFIG
+    """An FFN -based module that processes the input and returns an output."""
+    def __init__(self, config: NeoBERTConfig, expert_size: int,) -> None:
+        """
+    Initialize an expert. An expert is a FFN-based module that processes the input
+    and returns an output. Architecture based on Mixtral
+
+    :param: config: The configuration for the model.
+    :param: expert_size The dimension of the hidden layer of the FFN.
+    """
+        super().__init__()
+        self.identity = expert_size == 0
+
+        if not self.identity:
+            #NOT SURE ABOUT THIS PART
+            expert_size = int(2 * expert_size / 3)
+            expert_size = expert_size - (expert_size % 8)  # Make sure the size is a multiple of 8
+            self.ffn = SwiGLU(config.hidden_size, expert_size, config.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+#ATTENTION AU SELF.IDENTITY
+        if self.identity:
+            return x
+        x = self.ffn(x)
+        return x
+
+
+class MoEBlock(nn.Module):
+    """
+    A cost-based router, which uses a linear layer to route the input to the experts based on
+    the active task and the previous layer's output.
+    """
+
+    def __init__(
+        self,
+        config: NeoBERTConfig,
+    ) -> None:
+        """
+        Initialize a cost-based router. A cost-based router is a router that uses a
+        cost-based routing algorithm to route the input to the experts.
+
+        :param: config: The configuration for the model.
+        :param: expert_dims: The dimensions of the experts in this router.
+        """
+
+        super().__init__()
+
+        self.config = config
+        self.expert_dims = [int(expert_size) for expert_size in config.expert_sizes.split(",")]
+        self.num_experts = len(self.expert_dims)
+        
+        self.routing_strategy = config.routing_strategy
+
+        self.gate = nn.Linear(config.hidden_size, self.num_experts, bias=False)
+
+        self.experts = nn.ModuleList(
+            [Expert(config, expert_dim) for expert_dim in self.expert_dims],
+        )
+        self.jitter_noise = config.router_jitter_noise
+
+    #@torch.autocast(device_type="cuda", dtype=torch.float32) #probably useless given we use autocast in training loop
+
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        output_expert_usage_loss: bool,
+        pad_mask: torch.Tensor,
+        #task_ids: torch.Tensor,
+        *,
+        inference: bool = False,
+        inference_dropout_threshold: float | None = None,
+        inference_disable_complex_experts: bool = False,
+        output_activations: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """
+        Forward pass of the cost-based router.
+
+        :param: hidden_states: The output of the previous layer in the model.
+        :param: inference: Whether to run the router in inference mode.
+        :param: inference_dropout_threshold: If set when running in inference mode,
+            experts with a routing weight below this threshold will be disabled.
+        :param: inference_disable_complex_experts: If set to true when running in
+            inference mode, the most complex expert in each layer will be disabled.
+        :return: A tuple containing the raw router output, the router output, the
+            indices of the experts to activate, and the mean expert usage loss.
+
+        """
+        #add jitter
+        hidden_states_shape = hidden_states.shape
+        if self.training and self.jitter_noise > 0:
+            hidden_states *= torch.empty_like(hidden_states).uniform_(1.0 - self.jitter_noise, 1.0 + self.jitter_noise)
+        hidden_states = hidden_states.view(-1, hidden_states_shape[-1])
+
+        # router_logits: (batch * sequence_length, n_experts)
+        router_logits = self.gate(hidden_states)
+        routing_weights = softmax(router_logits, dim=1, dtype=torch.float)
+        raw_routing_weights = routing_weights.clone()
+
+        #compute expert usage loss 
+        if output_expert_usage_loss: 
+            mean_expert_usage_loss = self._MoEBlockRoutingCost(raw_routing_weights, pad_mask)
+
+        #if training, apply expert dropout and update routing weights
+        if self.training and self.config.apply_expert_dropout:
+            routing_weights = self._RoutingWeightsWithExpertDropout(router_logits,routing_weights)
+        
+        if self.routing_strategy == "top_k":
+        #Perform top k routing
+
+            if self.training:
+                top_k = self.config.num_experts_per_tok_training
+            else: 
+                top_k = self.config.num_experts_per_tok_inference
+            
+            final_hidden_states = self._top_k_routing(hidden_states, hidden_states_shape, routing_weights,top_k)
+        
+        elif self.routing_strategy == "top_p":
+            top_p = self.config.min_expert_cumprob_per_token
+            final_hidden_states = self._top_p_routing(hidden_states, hidden_states_shape, routing_weights,top_p)
+
+        output = (final_hidden_states,router_logits,)
+        if output_expert_usage_loss:
+            output += (mean_expert_usage_loss,)
+
+        return output #will probably stop outputing raw_routing_weights in future
+
+
+    def _RoutingWeightsWithExpertDropout(self, router_logits, routing_weights):
+
+        if (self.config.dropout_max_prob is not None
+                and self.config.dropout_router_weight_threshold is not None
+        ):
+
+            mask = (routing_weights < self.config.dropout_router_weight_threshold) & (
+                    torch.rand_like(routing_weights)
+                    < (
+                        self.config.dropout_max_prob
+                        - (
+                            self.config.dropout_max_prob
+                            / self.config.dropout_router_weight_threshold
+                        )
+                        * routing_weights
+                    )
+                )
+        
+            router_logits = torch.where(mask, float("-inf"), router_logits)
+            routing_weights = softmax(router_logits, dim=-1)
+
+        else:
+            logger.warning(
+                "Expert dropout was requested but `dropout_max_prob` or "
+                "`dropout_router_weight_threshold` not set. "
+                "Skipping expert dropout."
+            )
+    
+        return routing_weights
+    
+    def _MoEBlockRoutingCost(self,raw_routing_weights, pad_mask):
+
+        if len(self.expert_dims) > 1:
+
+            expert_dims_tensor = torch.tensor(self.expert_dims,dtype=torch.float32,
+                device=raw_routing_weights.device )
+            normalisation_factor = torch.sum(expert_dims_tensor)
+            normalised_expert_sizes = expert_dims_tensor / normalisation_factor#prevent overflow
+            routing_costs = normalised_expert_sizes**self.config.expert_cost_exponent
+            routing_costs = routing_costs.to(dtype = raw_routing_weights.dtype)#cast back to original dtype
+
+            #ignore padding_tokens
+            if pad_mask!= None: #pad_mask has shape (Batch, Heads, Length, Length) and routing_weights has shape (batch * sequence_length, n_experts)
+                boolean_pad_mask = pad_mask[:,0,0,:].reshape(-1)
+                boolean_pad_mask = (boolean_pad_mask != float("-inf")).squeeze(-1)
+                raw_routing_weights = raw_routing_weights[boolean_pad_mask,:] #quite compute expensive to reshape tensors
+
+                # boolean_pad_mask =  torch.where(pad_mask[:, 0, 0, :]==float(0.0),1,0).type(raw_routing_weights.dtype) #we have an additive padding mask which we convert
+                # # shape (batch, heads, seq_len, seq_len) --> (batch, seq_len)
+                # raw_routing_weights = raw_routing_weights * boolean_pad_mask.view(-1,1)
+
+            # Compute usage loss per token: (batch_size * seq_len)
+            expert_usage_loss = torch.einsum('ik,k->i', raw_routing_weights, routing_costs)
+
+            # Average over all tokens in the batch
+            mean_expert_usage_loss = expert_usage_loss.mean()
+        else:
+            mean_expert_usage_loss = None
+        return mean_expert_usage_loss
+    
+    def _top_k_routing(self, hidden_states,hidden_states_shape,routing_weights,top_k):
+
+            batch_size, sequence_length,hidden_dim = hidden_states_shape
+
+            routing_weights, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+            routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+            # we cast back to the input dtype
+            routing_weights = routing_weights.to(hidden_states.dtype)
+            
+            final_hidden_states = torch.zeros(
+                (batch_size * sequence_length, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
+            )
+
+            # One hot encode the selected experts to create an expert mask
+            # this will be used to easily index which expert is going to be sollicitated
+            expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=self.num_experts).permute(2, 1, 0)
+
+            expert_hitted = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+            for expert_idx in expert_hitted:
+                expert_layer = self.experts[expert_idx]
+                idx, top_x = torch.where(expert_mask[expert_idx].squeeze(0))
+                # Index the correct hidden states and compute the expert hidden state for
+                # the current expert. We need to make sure to multiply the output hidden
+                # states by `routing_weights` on the corresponding tokens (top-1 and top-2)
+                current_state = hidden_states[None, top_x].reshape(-1, hidden_dim)
+                current_hidden_states = expert_layer(current_state) * routing_weights[top_x, idx, None]
+
+                # However `index_add_`only support torch tensors for indexing so we'll use
+                # the `top_x` tensor here.
+                final_hidden_states.index_add_(0, top_x, current_hidden_states.to(hidden_states.dtype))
+            final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+            return final_hidden_states
+    
+
+    
+    def _top_p_routing(self, hidden_states, hidden_states_shape, routing_weights, top_p):
+        batch_size, sequence_length, hidden_dim = hidden_states_shape
+        sorted_weights, sorted_indices = torch.sort(routing_weights, dim=-1, descending=False)
+        
+        cum_probs = sorted_weights.cumsum(dim=-1)
+        mask = cum_probs > 1 - top_p
+
+        # Revert to original order
+        unsorted_mask = torch.zeros_like(mask, dtype=torch.bool)
+        expert_mask = unsorted_mask.scatter(dim=-1, index=sorted_indices, src=mask).permute(1, 0)  # shape: (num_experts, tokens)
+    
+        # Start building the final output
+        final_hidden_states = torch.zeros_like(hidden_states)
+        expert_hitted = torch.greater(expert_mask.sum(dim=(-1)), 0).nonzero()
+        # Route tokens to experts
+        for expert_idx in expert_hitted:
+            token_idx = torch.where(expert_mask[expert_idx.squeeze(0)])[0]  # which tokens go to this expert
+            
+            expert_layer = self.experts[expert_idx]
+            current_states = hidden_states[token_idx]
+
+            # Get and normalize the routing weights for this expert & selected tokens: although no normalising  mentioned in the paper
+            selected_tokens_weights = routing_weights[token_idx, expert_idx]
+            total_weights = (routing_weights * expert_mask.permute(1,0)).sum(dim=1) 
+            selected_tokens_total_weights = total_weights[token_idx]
+            selected_tokens_weights /= selected_tokens_total_weights + 1e-9
+
+            # Apply expert
+            expert_output = expert_layer(current_states) * selected_tokens_weights[:, None]
+            # Aggregate
+            final_hidden_states.index_add_(0, token_idx, expert_output)
+        final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+            
+        return final_hidden_states
+
+
+
+
+
+
+
+
+
+
+
+
+        # Step 4: Mask out non-selected weights, re-normalize
+        masked_weights = sorted_weights * top_p_mask
+        norm_factors = masked_weights.sum(dim=-1, keepdim=True) + 1e-9  # avoid div by 0
+        masked_weights = masked_weights / norm_factors
+
+        # Step 5: Get indices of selected experts, flat view
+        flat_indices = top_p_mask.nonzero(as_tuple=False)  # shape: (num_selected, 2)
+        token_idx = flat_indices[:, 0]
+        expert_pos = flat_indices[:, 1]
+        expert_idx = sorted_indices[token_idx, expert_pos]
+
+        # Step 6: Compute input to experts
+        selected_hidden_states = hidden_states[token_idx]  # (num_selected, hidden_dim)
+        selected_weights = masked_weights[token_idx, expert_pos].unsqueeze(-1)  # (num_selected, 1)
+
+        # Step 7: Prepare output buffer
+        final_hidden_states = torch.zeros_like(hidden_states)
+
+        # Step 8: Dispatch to experts
+        for i in range(self.num_experts):
+            idx = (expert_idx == i).nonzero(as_tuple=False).squeeze(-1)
+            if idx.numel() == 0:
+                continue
+            expert_input = selected_hidden_states[idx]  # (N, H)
+            expert_output = self.experts[i](expert_input)  # (N, H)
+            scaled_output = expert_output * selected_weights[idx]  # (N, H)
+            final_hidden_states.index_add_(0, token_idx[idx], scaled_output)
+
+        final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+        return final_hidden_states
+
+    
 
 
 class EncoderBlock(nn.Module):
@@ -91,47 +440,41 @@ class EncoderBlock(nn.Module):
         self.wo = nn.Linear(in_features=config.hidden_size, out_features=config.hidden_size, bias=False)
         self.resid_dropout = nn.Dropout(config.dropout)
 
-        # Feedforward network
-        match config.hidden_act.lower():
-            case "swiglu":
-                # To keep the number of parameters and the amount of computation constant, we reduce the number of
-                # hidden units by a factor of 2/3 (https://arxiv.org/pdf/2002.05202.pdf) and make it a multiple of 8 to
-                # avoid RuntimeError due to misaligned operand
-                multiple_of = 8
-                intermediate_size = int(2 * config.intermediate_size / 3)
-                intermediate_size = multiple_of * ((intermediate_size + multiple_of - 1) // multiple_of)
-                self.ffn = SwiGLU(config.hidden_size, intermediate_size, config.hidden_size, bias=False)
-            case "gelu":
-                self.ffn = nn.Sequential(
-                    nn.Linear(config.hidden_size, config.intermediate_size, bias=False),
-                    nn.GELU(),
-                    nn.Linear(config.intermediate_size, config.hidden_size, bias=False),
-                )
-
         self.attention_norm = (
             RMSNorm(config.hidden_size, config.norm_eps) if config.rms_norm else nn.LayerNorm(config.hidden_size, config.norm_eps)
         )
-        self.ffn_norm = (
+        self.expert_norm = (
             RMSNorm(config.hidden_size, config.norm_eps) if config.rms_norm else nn.LayerNorm(config.hidden_size, config.norm_eps)
         )
-
         self.ffn_dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, freqs_cis: torch.Tensor):
+
+        self.block_moe = MoEBlock(
+            config)
+
+    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, freqs_cis: torch.Tensor,output_expert_usage_loss: bool):
         x = x + self._att_block(self.attention_norm(x), pad_mask, freqs_cis)
-        x = x + self._ff_block(self.ffn_norm(x))
-        return x
+
+        moe_output = self.block_moe(self.expert_norm(x),output_expert_usage_loss,pad_mask)
+
+        x = x + self.ffn_dropout(moe_output[0]) 
+
+        return (x,*moe_output[1:],)
 
     def _att_block(self, x: torch.Tensor, pad_mask: torch.Tensor, freqs_cis: torch.Tensor):
         batch_size, seq_len, _ = x.shape
 
         xq, xk, xv = self.qkv(x).view(batch_size, seq_len, self.config.num_attention_heads, self.config.dim_head * 3).chunk(3, axis=-1)
 
+        # @torch._dynamo.disable
+        def _untraced_flash_attention(*args,**kwargs):
+            return memory_efficient_attention(*args, **kwargs)
+         
         if self.config.rope:
             xq, xk = apply_rotary_emb(xq, xk, freqs_cis)
 
         if self.config.flash_attention:
-            attn = memory_efficient_attention(query=xq, key=xk, value=xv, attn_bias=pad_mask, p=0)
+            attn = _untraced_flash_attention(query=xq, key=xk, value=xv, attn_bias=pad_mask, p=0)
         else:
             # Input and output are of dimension (B, H, M, K)
             attn = scaled_dot_product_attention(
@@ -143,9 +486,6 @@ class EncoderBlock(nn.Module):
             ).transpose(1, 2)
 
         return self.resid_dropout(self.wo(attn.reshape(batch_size, seq_len, self.config.num_attention_heads * self.config.dim_head)))
-
-    def _ff_block(self, x: torch.Tensor):
-        return self.ffn_dropout(self.ffn(x))
 
 
 class NormEncoderBlock(nn.Module):
@@ -290,10 +630,13 @@ class NeoBERT(NeoBERTPreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    def forward(self, src, pad_mask=None):
+    def forward(self, src, pad_mask=None, output_expert_usage_loss: bool = False, output_router_logits: bool = False):
+    
         # Expand and repeat: (Batch, Length) -> (Batch, Heads, Length, Length)
         if pad_mask is not None:
-            assert pad_mask.dtype != torch.bool and 1.0 not in pad_mask, "NeoBERT expects an additive pad_mask"
+            assert pad_mask.dtype != torch.bool, "NeoBERT expects an additive pad_mask (not bool)"
+            if torch.any(pad_mask == 1.0): #changed code to not break computational graph
+                raise ValueError("NeoBERT expects an additive pad_mask (no 1.0 values allowed)")
             pad_mask = pad_mask.unsqueeze(1).unsqueeze(1).repeat(1, self.config.num_attention_heads, pad_mask.size(-1), 1)
 
         # RoPE
@@ -311,16 +654,48 @@ class NeoBERT(NeoBERTPreTrainedModel):
             incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask)) * mask  #
             incremental_indices = incremental_indices.long() + self.config.pad_token_id
             x += self.positional_embedding(incremental_indices)
+        
+        if output_expert_usage_loss:
+            total_mean_expert_usage_loss = torch.tensor(0.0, device=src.device)
+        if output_router_logits:
+            concatenated_router_logits = ()
 
         # Transformer encoder
         for layer in self.transformer_encoder:
-            x = layer(x, pad_mask, freqs_cis)
+            layer_output = layer(x, pad_mask, freqs_cis,output_expert_usage_loss)
+            x = layer_output[0]
+            if output_router_logits:
+               router_logits = layer_output[1] #we always  output the router_logits at an encoder layer
+               concatenated_router_logits = concatenated_router_logits + (router_logits,)
+            if output_expert_usage_loss:
+                mean_expert_usage_loss = layer_output[2]
+                total_mean_expert_usage_loss += mean_expert_usage_loss
+            
 
+            # if output_activations:
+            #     block_activations = layer_output[3]
+
+    
+            # if output_all_pathways:
+            #     expert_usages.append(router_logits.cpu().detach().numpy())
+
+            # if output_activations:
+            #     expert_activations.append(block_activations)
+            
         # Final normalization layer
-        x = self.layer_norm(x)
+        output = {"hidden_representation":self.layer_norm(x)}
+        if output_router_logits:
+            output["router_logits"] = concatenated_router_logits
+        if output_expert_usage_loss:
+            output["expert_usage_loss"] = total_mean_expert_usage_loss
 
-        # Return the output of the last hidden layer
-        return x
+        # if output_all_pathways:
+        #     output += (expert_usages,)
+
+        # if output_activations:
+        #     output += (expert_activations,)
+
+        return output #ATTENTION ON A CHANGE LA FORME DE l'OUTPUT. MAINTENANT ON A AUSSI LA LOSS
 
 
 class NormNeoBERT(NeoBERTPreTrainedModel):
@@ -400,11 +775,16 @@ class NeoBERTLMHead(NeoBERTPreTrainedModel):
 
         self.post_init()
 
-    def forward(self, src, pad_mask=None):
-        hidden_representation = self.model.forward(src, pad_mask)
-        logits = self.decoder(hidden_representation)
+    def forward(self, src, pad_mask=None, output_expert_usage_loss: bool = False,output_router_logits: bool = False):
+        NeoBERT_output = self.model.forward(src, pad_mask, output_expert_usage_loss,output_router_logits)
+        logits = self.decoder(NeoBERT_output["hidden_representation"])
 
-        return {"hidden_representation": hidden_representation, "logits": logits}
+        NeoBERT_output["logits"] = logits
+        del NeoBERT_output["hidden_representation"]
+
+        return NeoBERT_output
+
+#ATTENTION: on a changé les outputs
 
 
 class NeoBERTForSequenceClassification(NeoBERTPreTrainedModel):
@@ -439,8 +819,10 @@ class NeoBERTForSequenceClassification(NeoBERTPreTrainedModel):
             if module.bias is not None:
                 module.bias.data.zero_()
 
-    def forward(self, src, pad_mask=None):
+    def forward(self, src, pad_mask=None, output_expert_usage_loss: bool = False, output_router_logits: bool = False):
         hidden_representation = self.model.forward(src, pad_mask)
+        NeoBERT_output = self.model.forward(src, pad_mask, output_expert_usage_loss,output_router_logits)
+        hidden_representation = NeoBERT_output["hidden_representation"]
 
         x = hidden_representation[:, 0, :]
         x = self.dropout(x)
@@ -450,7 +832,10 @@ class NeoBERTForSequenceClassification(NeoBERTPreTrainedModel):
 
         logits = self.classifier(x)
 
-        return {"hidden_representation": hidden_representation, "logits": logits}
+        NeoBERT_output["logits"] = logits
+        del NeoBERT_output["hidden_representation"]
+
+        return NeoBERT_output
 
 
 class NeoBERTHFForSequenceClassification(NeoBERTPreTrainedModel):

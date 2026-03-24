@@ -1,15 +1,18 @@
 defaults:
   - _self_
-  - dataset: refinedweb
-  - tokenizer: google
+  - dataset: CRAMMINGpile
+  - tokenizer: CRAMMINGtokenizer
   - model: 
     - neobert
     - 250M-opt
+    - mop
   - optimizer: adamw
   - scheduler: cosine_decay
-  - trainer: mlm
-  - dataloader: base
-  - datacollator: mlm_20
+  - trainer: 
+    - mlm
+    - losses
+  - dataloader: CRAMMINGdataloader
+  - datacollator: CRAMMINGmlm_15
 
 seed: 0
 
@@ -20,8 +23,8 @@ hydra:
 wandb:
   resume: never
   name: null
-  project: neo-bert
-  entity: sarath-chandar
+  project: MoP
+  entity: g-ruault-centralesup-lec
   tags: []
   dir: logs/wandb
   mode: online

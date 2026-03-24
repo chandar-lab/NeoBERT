@@ -1,0 +1,14 @@
+type: "hetero_moe"
+router_jitter_noise: 1e-5
+routing_strategy: 'top_p'
+#num_experts_per_tok :2 if routing_strategy is top_k
+min_expert_cumprob_per_token: 0.4 #based on https://arxiv.org/pdf/2403.07652
+expert_sizes: '432, 528, 624, 720, 816, 912, 1008, 1104'
+expert_cost_exponent: 2
+apply_expert_dropout: False
+loss:
+  penalty_loss_coeff: 0.1
+  entropy_loss_coeff: 3e-2
+  entropy_loss_epsilon: 1e-9
+
+# parameters defined in HmoE for language modelling https://arxiv.org/html/2408.10681v1
